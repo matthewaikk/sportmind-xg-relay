@@ -36,6 +36,14 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
            "Accept-Language": "en-US,en;q=0.9"}
 _errors = {}
 
+# Транспорт: curl_cffi имитирует TLS-почерк Chrome — Cloudflare (Sofascore)
+# часто пропускает такие запросы даже с датацентерных IP (GitHub Actions),
+# где чистый urllib получает 403. Нет библиотеки — честный fallback.
+try:
+    from curl_cffi import requests as _cffi
+except Exception:
+    _cffi = None
+
 # --- Источник 1: football-data (ключ скана -> код лиги) ---
 FD_LEAGUES = {
     "england": "E0", "spain": "SP1", "france": "F1", "germany": "D1",
@@ -65,8 +73,14 @@ def _get(url, binary=False):
     last = None
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers=HEADERS)
-            data = urllib.request.urlopen(req, timeout=40).read()
+            if _cffi is not None:
+                r = _cffi.get(url, headers=HEADERS, timeout=40, impersonate="chrome")
+                if r.status_code != 200:
+                    raise RuntimeError(f"HTTP {r.status_code}")
+                data = r.content
+            else:
+                req = urllib.request.Request(url, headers=HEADERS)
+                data = urllib.request.urlopen(req, timeout=40).read()
             return data if binary else data.decode("utf-8", "ignore")
         except Exception as e:
             last = f"{type(e).__name__}: {str(e)[:150]}"
@@ -264,7 +278,24 @@ def fetch_sofa():
     return leagues
 
 
+def _ensure_cffi():
+    """curl_cffi не в stdlib, а workflow на GitHub его не ставит — ставим
+    сами при старте (Actions имеют интернет). Не вышло — честный urllib."""
+    global _cffi
+    if _cffi is not None:
+        return
+    try:
+        import subprocess
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q",
+                        "curl_cffi"], timeout=240, check=False)
+        from curl_cffi import requests as r
+        _cffi = r
+    except Exception:
+        _cffi = None
+
+
 def main():
+    _ensure_cffi()
     out = {"updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "season": SEASON,
            "leagues": {}, "errors": _errors}
